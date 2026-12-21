@@ -1,0 +1,39 @@
+/** Tiny fetch helpers (global fetch, no API keys, hard timeouts and size caps). */
+export async function download(url: string, maxBytes: number, timeoutMs = 8000): Promise<Buffer | null> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: ctl.signal, redirect: 'follow' });
+    if (!res.ok) return null;
+    if (Number(res.headers.get('content-length') ?? 0) > maxBytes) return null;
+    const buf = Buffer.from(await res.arrayBuffer());
+    return buf.length <= maxBytes ? buf : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Reads exactly ONE redirect hop (the Location header) from a URL shortener without ever contacting the
+ * destination, so AlexZer never touches (or leaks the host IP to) an attacker's logging server.
+ */
+export async function redirectTarget(url: string, timeoutMs = 3500): Promise<string | null> {
+  if (!/^https?:\/\//i.test(url)) return null;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { method: 'GET', redirect: 'manual', signal: ctl.signal, headers: { 'user-agent': 'Mozilla/5.0 (compatible; AlexZerLinkCheck)' } });
+    void res.body?.cancel().catch(() => undefined);
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      return loc ? new URL(loc, url).href : null;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}

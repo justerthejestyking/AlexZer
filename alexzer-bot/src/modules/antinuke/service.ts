@@ -1,0 +1,443 @@
+import { AuditLogEvent as A, type Guild } from 'discord.js';
+import type { Bot } from '../../client';
+import { PermissionFlagsBits as P, type GuildMember } from 'discord.js';
+import { DANGEROUS_PERMS, hasDangerous, permNames } from '../../core/access';
+import { TTLCache } from '../../core/cache';
+import { createLogger } from '../../core/logger';
+import { SlidingWindow } from '../../core/ratelimit';
+import { NUKE_LABELS, type NukeAction, type Punishment } from '../../core/settings';
+import { card } from '../../core/ui';
+import { clip, errMsg, plural } from '../../core/util';
+import type { AuditEntry } from '../../types';
+import { newLedger, type Ledger } from '../recovery/service';
+
+const log = createLogger('antinuke');
+
+const COUNTED: Partial<Record<number, NukeAction>> = {
+  [A.ChannelDelete]: 'channelDelete', [A.ChannelCreate]: 'channelCreate',
+  [A.RoleDelete]: 'roleDelete', [A.RoleCreate]: 'roleCreate',
+  [A.MemberBanAdd]: 'memberBan', [A.MemberKick]: 'memberKick',
+  [A.WebhookCreate]: 'webhookCreate', [A.EmojiDelete]: 'emojiDelete', [A.StickerDelete]: 'emojiDelete',
+};
+const SPECIAL = new Set<number>([
+  A.BotAdd, A.MemberPrune, A.RoleUpdate, A.MemberRoleUpdate, A.GuildUpdate, A.MessageDelete, A.MessageBulkDelete,
+  A.ChannelUpdate, A.ChannelOverwriteCreate, A.ChannelOverwriteUpdate, A.ChannelOverwriteDelete,
+  A.AutoModerationRuleDelete, A.AutoModerationRuleUpdate,
+]);
+
+/**
+ * Anti-nuke. Everything is driven by the real-time audit-log stream (GuildAuditLogEntryCreate): the executor is
+ * verified by Discord itself, so only the person who actually did the damage is ever punished.
+ */
+export class AntiNukeService {
+  private readonly windows = new SlidingWindow();
+  private readonly risk = new SlidingWindow();
+  private readonly beast = new Map<string, number>();
+  private readonly slow = new SlidingWindow();
+  private readonly pool = new SlidingWindow();
+  private readonly poolWho = new TTLCache<string, Set<string>>(60_000, 300);
+  private readonly events = new SlidingWindow();
+  private readonly healthAlerted = new Map<string, { key: string; at: number }>();
+  private readonly resync = new Map<string, NodeJS.Timeout>();
+  private readonly ledgers = new TTLCache<string, Ledger>(15 * 60_000, 300);
+  private readonly punished = new TTLCache<string, true>(5 * 60_000, 300);
+  private readonly incident = new Map<string, number>();
+  private readonly timers = new Map<string, NodeJS.Timeout>();
+
+  constructor(private readonly bot: Bot) {}
+
+  inIncident(guildId: string): boolean {
+    return (this.incident.get(guildId) ?? 0) > Date.now();
+  }
+
+  sweep(): void {
+    this.windows.sweep();
+    this.ledgers.sweep();
+    for (const [g, t] of this.incident) if (t < Date.now()) this.incident.delete(g);
+  }
+
+  private ledger(guildId: string, uid: string): Ledger {
+    const key = `${guildId}:${uid}`;
+    return this.ledgers.get(key) ?? this.ledgers.set(key, newLedger());
+  }
+
+  async handle(e: AuditEntry, guild: Guild): Promise<void> {
+    const n = this.bot.settings.get(guild.id).antiNuke;
+    const uid = e.executorId;
+    if (!n.enabled || uid === this.bot.user?.id) return;
+    if (!uid) {
+      // Linked-role / system grants carry no executor: dangerous roles handed out that way are taken straight back.
+      if (e.action === A.MemberRoleUpdate && n.protectPermissions) await this.onMemberRoles(guild, e, null);
+      return;
+    }
+    let counted = COUNTED[e.action];
+    if (e.action === A.MemberUpdate) counted = e.changes.some((c) => c.key === 'communication_disabled_until' && c.new) ? 'memberTimeout' : undefined;
+    if (!counted && !SPECIAL.has(e.action)) return;
+
+    const vaultDelete = e.action === A.ChannelDelete && !!e.targetId && this.bot.vault.isVaultChannel(guild.id, e.targetId);
+    if (this.bot.access.isOwnerLevel(guild, uid)) {
+      if (vaultDelete && e.targetId) this.bot.vault.release(guild, e.targetId);
+      return;
+    }
+    let mult = 1;
+    if (await this.bot.access.trusted(guild, uid)) {
+      if (vaultDelete && e.targetId) { this.bot.vault.release(guild, e.targetId); return; }
+      if (n.maintenanceUntil > Date.now() || !(n.zeroTrust || n.antiBetray)) return;
+      if (!n.zeroTrust) {
+        // Anti-betray: whitelisted accounts can be hacked too, so they keep (x3) limits on destructive actions.
+        if (!counted) return;
+        mult = 3;
+      }
+    }
+    switch (e.action) {
+      case A.BotAdd: if (n.protectBots) await this.onBotAdd(guild, e, uid); return;
+      case A.MemberPrune: await this.trigger(guild, uid, 'Member prune'); return;
+      case A.RoleUpdate: if (n.protectPermissions) await this.onRoleUpdate(guild, e, uid); return;
+      case A.MemberRoleUpdate: await this.onMemberRoles(guild, e, uid); return;
+      case A.GuildUpdate: if (n.protectGuild) await this.onGuildUpdate(guild, e, uid); return;
+      case A.MessageDelete: case A.MessageBulkDelete: await this.onMessageDelete(guild, e, uid); return;
+      case A.ChannelOverwriteCreate: case A.ChannelOverwriteUpdate: await this.onOverwrite(guild, e, uid); await this.onChannelTamper(guild, e); return;
+      case A.ChannelUpdate: case A.ChannelOverwriteDelete: await this.onChannelTamper(guild, e); return;
+      case A.AutoModerationRuleDelete: case A.AutoModerationRuleUpdate: this.scheduleResync(guild); return;
+      default:
+    }
+    if (counted) await this.onCounted(guild, e, uid, counted, mult);
+  }
+
+  /** Counts an action against the configured limit; returns true when it triggered the punishment. */
+  async note(guild: Guild, uid: string, action: NukeAction, why: string, mult = 1): Promise<boolean> {
+    const cfg = this.bot.settings.get(guild.id).antiNuke;
+    if (!cfg.enabled || ((await this.bot.access.trusted(guild, uid)) && !cfg.zeroTrust && mult === 1)) return false;
+    const lim = cfg.limits[action];
+    const key = `${guild.id}:${uid}:${action}`;
+    const allowed = this.isBeast(guild.id) ? 0 : lim.count * mult;
+    const n = this.windows.hit(key, lim.seconds * 1000);
+    let breach = n > allowed ? `${n} in ${lim.seconds}s, limit ${allowed}${this.isBeast(guild.id) ? ', beast mode' : ''}` : '';
+    if (!breach && cfg.slowBurn) {
+      // Slow-burn guard: spreading the damage out to stay under the burst limit still adds up over minutes and hours.
+      const m5 = this.slow.hit(`${key}:5m`, 300_000);
+      const h1 = this.slow.hit(`${key}:1h`, 3_600_000);
+      if (m5 > lim.count * 3 * mult) breach = `${m5} in 5 minutes (slow-burn)`;
+      else if (h1 > lim.count * 6 * mult) breach = `${h1} in 1 hour (slow-burn)`;
+    }
+    if (breach) {
+      await this.trigger(guild, uid, `${NUKE_LABELS[action]}: ${why} (${breach})`);
+      return true;
+    }
+    // Pooled guard: several accounts that each stay below their own limit are still one attack.
+    const pk = `${guild.id}:${action}`;
+    const pooled = this.pool.hit(pk, lim.seconds * 1000);
+    const who = this.poolWho.get(pk) ?? this.poolWho.set(pk, new Set());
+    who.add(uid);
+    if (who.size >= 2 && pooled > lim.count * 2) {
+      this.engageBeast(guild, `coordinated ${NUKE_LABELS[action].toLowerCase()}`, true);
+      for (const u of who) await this.trigger(guild, u, `Coordinated ${NUKE_LABELS[action].toLowerCase()}: ${pooled} actions by ${who.size} accounts in ${lim.seconds}s`);
+      return true;
+    }
+    return false;
+  }
+
+  /** Server-wide high-alert: for a while the first destructive action by anyone untrusted is punished on sight. */
+  engageBeast(guild: Guild, why: string, emergency: boolean): void {
+    const cfg = this.bot.settings.get(guild.id).antiNuke;
+    if (!cfg.beastMode || this.isBeast(guild.id)) return;
+    this.beast.set(guild.id, Date.now() + cfg.beastMinutes * 60_000);
+    void this.bot.logs.alert(guild, 'security', { emoji: 'nuke', title: 'Beast mode engaged', color: 'security', desc: `${why}. For ${cfg.beastMinutes} minutes the first destructive action by anyone untrusted is punished on sight.` });
+    if (emergency && cfg.autoEmergency) void this.emergency(guild, true, `Beast mode: ${why}`);
+  }
+
+  /**
+   * Early warning straight from the gateway, independent of the audit log: if the audit stream is delayed, blocked
+   * or the bot lost View Audit Log, a surge of deletions still puts the server on high alert.
+   */
+  onGatewayDestruction(guild: Guild, kind: string): void {
+    const cfg = this.bot.settings.get(guild.id).antiNuke;
+    if (!cfg.enabled || !cfg.beastMode) return;
+    if (this.events.hit(`${guild.id}:${kind}`, 5000) >= cfg.earlyWarn) this.engageBeast(guild, `${kind} surge detected`, false);
+  }
+
+  private scheduleResync(guild: Guild): void {
+    clearTimeout(this.resync.get(guild.id));
+    this.resync.set(guild.id, setTimeout(() => { this.resync.delete(guild.id); void this.bot.automod.syncNative(guild); }, 2000));
+  }
+
+  /** Channel permission overwrites that hand out management rights are stripped again. */
+  private async onOverwrite(guild: Guild, e: AuditEntry, uid: string): Promise<void> {
+    const ch = e.targetId ? guild.channels.cache.get(e.targetId) : undefined;
+    const id = e.extra?.id as string | undefined;
+    if (!ch || !id || !('permissionOverwrites' in ch)) return;
+    const ow = ch.permissionOverwrites.cache.get(id);
+    if (!ow) return;
+    const bad = { ManageChannels: P.ManageChannels, ManageRoles: P.ManageRoles, ManageWebhooks: P.ManageWebhooks, MentionEveryone: P.MentionEveryone } as const;
+    const opts: Record<string, null> = {};
+    for (const [k, bit] of Object.entries(bad)) if (ow.allow.has(bit)) opts[k] = null;
+    if (!Object.keys(opts).length) return;
+    await ow.edit(opts, '[AlexZer] reverted a management-permission grant').catch(() => undefined);
+    await this.bot.logs.alert(guild, 'security', { emoji: 'shield', title: 'Channel permission grant reverted', color: 'warning', desc: `<@${uid}> gave <#${ch.id}> management rights to \`${id}\`. They were removed again.` });
+    if (this.windows.hit(`${guild.id}:${uid}:perm`, 60_000) >= 2) await this.trigger(guild, uid, 'Repeated dangerous permission grants');
+  }
+
+  // ---------------------------------------------------------------- self-protection
+  /** Alerts when AlexZer itself is crippled (lost permissions, outranked): the most common way a bypass starts. */
+  async checkHealth(guild: Guild, force = false): Promise<string[]> {
+    const me = guild.members.me ?? (await guild.members.fetchMe().catch(() => null));
+    if (!me) return [];
+    const problems: string[] = [];
+    if (!me.permissions.has(P.Administrator)) {
+      const need = P.ViewAuditLog | P.BanMembers | P.KickMembers | P.ManageRoles | P.ManageChannels | P.ManageGuild | P.ManageWebhooks | P.ModerateMembers | P.ManageMessages;
+      const miss = permNames(need & ~me.permissions.bitfield);
+      if (miss.length) problems.push(`Missing permissions: ${miss.join(', ')}`);
+    }
+    const exposed = guild.members.cache.filter((m) => !m.user.bot && m.id !== guild.ownerId && hasDangerous(m.permissions.bitfield) && m.roles.highest.comparePositionTo(me.roles.highest) >= 0 && !this.bot.access.quickTrusted(guild, m.id));
+    if (exposed.size) problems.push(`${exposed.size} member(s) with dangerous permissions rank at or above my role, so I could not punish them. Move my role to the very top.`);
+    const key = problems.join('|');
+    const prev = this.healthAlerted.get(guild.id);
+    if (problems.length && (force || !prev || prev.key !== key || Date.now() - prev.at > 12 * 3_600_000)) {
+      this.healthAlerted.set(guild.id, { key, at: Date.now() });
+      const embed = { emoji: 'warning' as const, title: 'Protection is degraded', color: 'security' as const, desc: problems.map((p) => `- ${p}`).join('\n') };
+      void this.bot.logs.alert(guild, 'security', embed);
+      const owner = await guild.fetchOwner().catch(() => null);
+      await owner?.send({ embeds: [card(this.bot, embed)] }).catch(() => undefined);
+    } else if (!problems.length) this.healthAlerted.delete(guild.id);
+    return problems;
+  }
+
+  async healthTick(): Promise<void> {
+    for (const g of this.bot.guilds.cache.values()) await this.checkHealth(g).catch(() => undefined);
+  }
+
+  /** A moderator using AlexZer's own /ban and /kick is limited as well (a hacked moderator cannot mass-ban through the bot). */
+  staffAllowed(guild: Guild, userId: string, action: 'memberBan' | 'memberKick'): boolean {
+    const cfg = this.bot.settings.get(guild.id).antiNuke;
+    if (!cfg.enabled || this.bot.access.quickTrusted(guild, userId)) return true;
+    const lim = cfg.limits[action];
+    return this.windows.hit(`${guild.id}:${userId}:cmd:${action}`, lim.seconds * 4000) <= lim.count * 4;
+  }
+
+  isBeast(guildId: string): boolean {
+    return (this.beast.get(guildId) ?? 0) > Date.now();
+  }
+
+  // ---------------------------------------------------------------- emergency mode
+  /** Emergency mode: pauses invites, locks channels and strips dangerous permissions from non-trusted roles (restored exactly afterwards). */
+  async emergency(guild: Guild, on: boolean, why: string): Promise<number> {
+    const s = this.bot.settings.get(guild.id);
+    const tasks: Promise<unknown>[] = [];
+    let touched = 0;
+    if (on) {
+      const stripped: Record<string, string> = { ...s.antiNuke.emergencyStripped };
+      const me = guild.members.me;
+      for (const role of guild.roles.cache.values()) {
+        if (role.managed || s.trustedRoles.includes(role.id) || !hasDangerous(role.permissions.bitfield)) continue;
+        if (me && role.id !== guild.id && role.comparePositionTo(me.roles.highest) >= 0) continue;
+        stripped[role.id] = stripped[role.id] ?? role.permissions.bitfield.toString();
+        tasks.push(this.bot.queue.add(() => role.setPermissions(role.permissions.bitfield & ~DANGEROUS_PERMS, `[AlexZer] emergency mode: ${why}`)));
+        touched++;
+      }
+      this.bot.settings.update(guild.id, (x) => { x.antiNuke.emergencyUntil = Date.now() + x.antiNuke.emergencyMinutes * 60_000; x.antiNuke.emergencyStripped = stripped; });
+      tasks.push(guild.disableInvites(true));
+      tasks.push(this.bot.antiraid.lockGuild(guild, this.bot.user?.id ?? '0', s.antiNuke.emergencyMinutes, 'Emergency mode'));
+    } else {
+      for (const [id, bits] of Object.entries(s.antiNuke.emergencyStripped)) {
+        const role = guild.roles.cache.get(id);
+        if (role) { tasks.push(this.bot.queue.add(() => role.setPermissions(BigInt(bits), '[AlexZer] emergency mode ended'))); touched++; }
+      }
+      this.bot.settings.update(guild.id, (x) => { x.antiNuke.emergencyUntil = 0; x.antiNuke.emergencyStripped = {}; });
+      if (!s.antiRaid.invitesPaused) tasks.push(guild.disableInvites(false));
+      tasks.push(this.bot.antiraid.unlockGuild(guild));
+    }
+    const res = await Promise.allSettled(tasks);
+    for (const r of res) if (r.status === 'rejected') log.debug(`emergency step failed: ${errMsg(r.reason)}`);
+    await this.bot.logs.alert(guild, 'security', {
+      emoji: on ? 'siren' : 'unlock', title: on ? 'Emergency mode ON' : 'Emergency mode OFF', color: on ? 'security' : 'success',
+      desc: on ? `${why}\nInvites paused, channels locked and ${touched} risky role(s) stripped of dangerous permissions until <t:${Math.floor((s.antiNuke.emergencyUntil || Date.now() + s.antiNuke.emergencyMinutes * 60_000) / 1000)}:R>.` : `${why}\nPermissions of ${touched} role(s) restored, channels unlocked.`,
+    });
+    return touched;
+  }
+
+  async tick(): Promise<void> {
+    const now = Date.now();
+    for (const g of this.bot.guilds.cache.values()) {
+      const n = this.bot.settings.get(g.id).antiNuke;
+      if (n.emergencyUntil && n.emergencyUntil <= now) await this.emergency(g, false, 'Emergency mode expired.').catch((e) => log.warn(errMsg(e)));
+    }
+  }
+
+  private async onCounted(guild: Guild, e: AuditEntry, uid: string, action: NukeAction, mult: number): Promise<void> {
+    const cfg = this.bot.settings.get(guild.id);
+    const led = this.ledger(guild.id, uid);
+    const t = e.targetId;
+    led.touched++;
+    if (t) {
+      if (action === 'channelDelete') led.channels.add(t);
+      else if (action === 'channelCreate') led.createdChannels.add(t);
+      else if (action === 'roleDelete') led.roles.add(t);
+      else if (action === 'roleCreate') led.createdRoles.add(t);
+      else if (action === 'memberBan') led.bans.add(t);
+      else if (action === 'emojiDelete') (e.action === A.StickerDelete ? led.stickers : led.emojis).add(t);
+    }
+    if (action === 'webhookCreate' && cfg.antiNuke.protectWebhooks && t) {
+      const hook = await this.bot.fetchWebhook(t).catch(() => null);
+      await hook?.delete('[AlexZer] unauthorised webhook').catch(() => undefined);
+    }
+    if (action === 'channelDelete' && t && cfg.vault.punishTamper && this.bot.vault.isVaultChannel(guild.id, t)) {
+      await this.trigger(guild, uid, 'Deleted a protected log channel');
+      return;
+    }
+    if (this.risk.hit(guild.id, 60_000) >= cfg.antiNuke.beastPoints) this.engageBeast(guild, 'server-wide risk is high', true);
+    if (await this.note(guild, uid, action, 'burst', mult)) return;
+    if (this.punished.has(`${guild.id}:${uid}`)) this.scheduleRecovery(guild, uid);
+  }
+
+  private async onBotAdd(guild: Guild, e: AuditEntry, uid: string): Promise<void> {
+    if (!e.targetId) return;
+    const bot = await guild.members.fetch(e.targetId).catch(() => null);
+    const out = await bot?.kick('[AlexZer] bot added by an untrusted user').then(() => 'and was kicked', () => 'but could not be kicked (role hierarchy)') ?? 'but could not be found';
+    await this.bot.logs.alert(guild, 'security', {
+      emoji: 'warning', title: 'Unauthorised bot blocked', color: 'warning',
+      desc: `<@${uid}> added <@${e.targetId}> ${out}. Add the person to the whitelist with \`/whitelist add\` if this was intended.`,
+    });
+  }
+
+  private async onRoleUpdate(guild: Guild, e: AuditEntry, uid: string): Promise<void> {
+    const ch = e.changes.find((c) => c.key === 'permissions');
+    if (!ch || !e.targetId) return;
+    const before = BigInt(String(ch.old ?? 0));
+    const after = BigInt(String(ch.new ?? 0));
+    if (!hasDangerous(after & ~before)) return;
+    await guild.roles.cache.get(e.targetId)?.setPermissions(before, '[AlexZer] reverted a dangerous permission grant').catch(() => undefined);
+    await this.bot.logs.alert(guild, 'security', { emoji: 'shield', title: 'Dangerous permission grant reverted', color: 'warning', desc: `<@${uid}> gave <@&${e.targetId}> dangerous permissions. The change was undone.` });
+    if (this.windows.hit(`${guild.id}:${uid}:perm`, 60_000) >= 2) await this.trigger(guild, uid, 'Repeated dangerous permission grants');
+  }
+
+  private async onMemberRoles(guild: Guild, e: AuditEntry, uid: string | null): Promise<void> {
+    const removed = (e.changes.find((c) => c.key === '$remove')?.new as { id: string }[] | undefined) ?? [];
+    if (uid && removed.length && e.targetId && !e.changes.some((c) => c.key === '$add')) {
+      const led = this.ledger(guild.id, uid);
+      const set = led.stripped.get(e.targetId) ?? new Set<string>();
+      for (const r of removed) set.add(r.id);
+      led.stripped.set(e.targetId, set);
+      if (await this.note(guild, uid, 'roleStrip', 'roles removed from members')) return;
+      if (this.punished.has(`${guild.id}:${uid}`)) this.scheduleRecovery(guild, uid);
+      return;
+    }
+    if (!this.bot.settings.get(guild.id).antiNuke.protectPermissions) return;
+    const added = (e.changes.find((c) => c.key === '$add')?.new as { id: string }[] | undefined) ?? [];
+    const bad = added.map((r) => guild.roles.cache.get(r.id)).filter((r) => r && hasDangerous(r.permissions.bitfield));
+    if (!bad.length || !e.targetId) return;
+    const member = await guild.members.fetch(e.targetId).catch(() => null);
+    await member?.roles.remove(bad.map((r) => r!.id), '[AlexZer] dangerous role granted by an untrusted user').catch(() => undefined);
+    await this.bot.logs.alert(guild, 'security', { emoji: 'shield', title: 'Dangerous role grant reverted', color: 'warning', desc: `${uid ? `<@${uid}>` : 'A linked-role / system grant'} gave ${bad.map((r) => `<@&${r!.id}>`).join(' ')} to <@${e.targetId}>. It was removed again.` });
+    if (uid && this.windows.hit(`${guild.id}:${uid}:perm`, 60_000) >= 2) await this.trigger(guild, uid, 'Repeated dangerous role grants');
+  }
+
+  private async onGuildUpdate(guild: Guild, e: AuditEntry, uid: string): Promise<void> {
+    const done = await this.bot.recovery.revertGuildChanges(guild, e.changes);
+    if (done.length) {
+      await this.bot.logs.alert(guild, 'security', { emoji: 'recover', title: 'Server settings restored', color: 'warning', desc: `<@${uid}> changed **${done.join(', ')}**. The previous values were restored.` });
+    }
+    if (this.windows.hit(`${guild.id}:${uid}:guild`, 60_000) >= 3) await this.trigger(guild, uid, 'Repeated unauthorised server changes');
+  }
+
+  private async onMessageDelete(guild: Guild, e: AuditEntry, uid: string): Promise<void> {
+    const channelId: string | null = e.action === A.MessageBulkDelete ? e.targetId : (e.extra?.channel?.id ?? null);
+    const count = Number(e.extra?.count ?? 1);
+    this.bot.msgs.noteDeleter(channelId, uid);
+    if (channelId && this.bot.vault.isVaultChannel(guild.id, channelId) && this.bot.settings.get(guild.id).vault.punishTamper) {
+      if (this.windows.hit(`${guild.id}:${uid}:tamper`, 60_000) >= 3) await this.trigger(guild, uid, 'Deleting log-channel messages');
+      return;
+    }
+    if (e.action === A.MessageBulkDelete && count >= 30) await this.note(guild, uid, 'messageWipe', `bulk-deleted ${count} messages`);
+  }
+
+  private async onChannelTamper(guild: Guild, e: AuditEntry): Promise<void> {
+    if (!e.targetId || !this.bot.vault.isVaultChannel(guild.id, e.targetId)) return;
+    const ch = guild.channels.cache.get(e.targetId);
+    if (!ch || !ch.isTextBased() || ch.isThread() || !('permissionOverwrites' in ch)) return;
+    await this.bot.vault.protect(guild, ch as never).catch(() => undefined);
+    await this.bot.logs.alert(guild, 'security', { emoji: 'vault', title: 'Log channel permissions restored', color: 'warning', desc: `<@${e.executorId}> changed <#${e.targetId}>. AlexZer locked it down again.` });
+  }
+
+  private async punish(guild: Guild, uid: string, mode: Punishment, why: string): Promise<string> {
+    const reason = clip(`[AlexZer Anti-Nuke] ${why}`, 400);
+    const cached = guild.members.cache.get(uid);
+    const strip = async (m: GuildMember | null | undefined): Promise<number> => {
+      const risky = m?.roles.cache.filter((r) => r.id !== guild.id && !r.managed && hasDangerous(r.permissions.bitfield));
+      if (m && risky?.size) await m.roles.remove(risky, reason);
+      return risky?.size ?? 0;
+    };
+    try {
+      if (mode === 'ban' || cached?.user.bot || (!cached && mode !== 'kick' && mode !== 'quarantine')) {
+        // Fast path: the ban leaves immediately (no member fetch) and role stripping runs next to it as a fallback.
+        const [ban] = await Promise.allSettled([guild.members.ban(uid, { reason, deleteMessageSeconds: 0 }), strip(cached)]);
+        if (ban.status === 'fulfilled') return 'banned';
+        throw ban.reason;
+      }
+      const member = cached ?? (await guild.members.fetch(uid).catch(() => null));
+      if (mode === 'kick' && member) { await member.kick(reason); return 'kicked'; }
+      if (mode === 'quarantine' && member) {
+        try { await this.bot.mod.quarantine(member, this.bot.user?.id ?? '0', reason); return 'quarantined'; } catch { /* no quarantine role: strip instead */ }
+      }
+      return `stripped of ${plural(await strip(member), 'dangerous role')}`;
+    } catch (err) {
+      log.warn(`punishment failed in ${guild.id}: ${errMsg(err)}`);
+      const stripped = await strip(cached).catch(() => 0);
+      return stripped ? `could not be banned (role hierarchy); ${plural(stripped, 'dangerous role')} stripped instead` : `NOT punished (${errMsg(err)}). Move AlexZer's role above the attacker`;
+    }
+  }
+
+  async trigger(guild: Guild, uid: string, why: string): Promise<void> {
+    const key = `${guild.id}:${uid}`;
+    this.incident.set(guild.id, Date.now() + 10 * 60_000);
+    if (this.punished.has(key)) { this.scheduleRecovery(guild, uid, 800); return; }
+    this.punished.set(key, true);
+    const cfg = this.bot.settings.get(guild.id).antiNuke;
+    const t0 = Date.now();
+    const punishing = this.punish(guild, uid, cfg.punishment, why);
+    this.scheduleRecovery(guild, uid, 0);
+    const outcome = await punishing;
+    const took = Date.now() - t0;
+    const led = this.ledger(guild.id, uid);
+    this.bot.db.run(
+      'INSERT INTO incidents (guild_id, kind, executor_id, reason, evidence, outcome, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      guild.id, 'anti-nuke', uid, why,
+      JSON.stringify({ channels: [...led.channels], roles: [...led.roles], bans: [...led.bans], emojis: [...led.emojis], touched: led.touched }), outcome, Date.now(),
+    );
+    this.scheduleRecovery(guild, uid, 0);
+    const embed = card(this.bot, {
+      emoji: 'nuke', title: 'Anti-Nuke triggered', color: 'security',
+      desc: `<@${uid}> (\`${uid}\`) was **${outcome}** in ${took} ms.\n${why}`,
+      fields: [
+        { name: 'Channels deleted', value: String(led.channels.size), inline: true },
+        { name: 'Roles deleted', value: String(led.roles.size), inline: true },
+        { name: 'Members banned', value: String(led.bans.size), inline: true },
+      ],
+    });
+    await this.bot.logs.send(guild, 'security', embed);
+    const owner = await guild.fetchOwner().catch(() => null);
+    await owner?.send({ embeds: [embed] }).catch(() => undefined);
+  }
+
+  private scheduleRecovery(guild: Guild, uid: string, delay = 1200): void {
+    const key = `${guild.id}:${uid}`;
+    clearTimeout(this.timers.get(key));
+    this.timers.set(key, setTimeout(() => { this.timers.delete(key); void this.recover(guild, uid); }, delay));
+  }
+
+  private async recover(guild: Guild, uid: string): Promise<void> {
+    const cfg = this.bot.settings.get(guild.id).antiNuke;
+    const led = this.ledgers.get(`${guild.id}:${uid}`);
+    if (!cfg.autoRecover || !led) return;
+    if (![led.channels, led.roles, led.createdChannels, led.createdRoles, led.bans, led.emojis, led.stickers].some((s) => s.size)) return;
+    try {
+      const s = await this.bot.recovery.recoverIncident(guild, led);
+      await this.bot.logs.alert(guild, 'security', {
+        emoji: 'recover', title: 'Auto-recovery finished', color: 'success',
+        desc: `Recovered in ${s.ms} ms: ${s.channels} channels, ${s.roles} roles, ${s.emojis} emojis, ${s.stickers} stickers; cleaned ${s.cleaned} attacker-made items; unbanned ${s.unbanned}. Messages are being re-posted in the background.`,
+        fields: s.notes.length ? [{ name: 'Notes', value: clip(s.notes.slice(0, 6).join('\n'), 900) }] : undefined,
+      });
+    } catch (err) {
+      log.error(`recovery failed in ${guild.id}: ${errMsg(err)}`);
+    }
+  }
+}
